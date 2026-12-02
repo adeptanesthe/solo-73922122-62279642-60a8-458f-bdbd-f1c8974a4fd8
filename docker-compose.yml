@@ -1,0 +1,16 @@
+services:
+  desk:
+    build: .
+    image: topup-drill:local
+    container_name: topup-drill
+    ports:
+      - "${DRILL_PORT:-8000}:8000"
+    environment:
+      TOUPUP_DB: /data/desk.sqlite3
+      PORT: "8000"
+    volumes:
+      - drill-data:/data
+    restart: unless-stopped
+
+volumes:
+  drill-data:

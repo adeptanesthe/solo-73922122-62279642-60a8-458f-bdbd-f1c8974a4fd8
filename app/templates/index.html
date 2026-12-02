@@ -1,0 +1,204 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>指数基金尾盘补仓演练台</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<main>
+  <header class="top">
+    <div>
+      <h1>指数基金尾盘补仓演练台</h1>
+      <p class="sub">离线演练 · 金额为整数分 · 股价固定 · 每批每股最多 8 手</p>
+    </div>
+    <form method="post" action="{{ url_for('reset_demo') }}">
+      <button class="ghost" type="submit">恢复内置样例</button>
+    </form>
+  </header>
+
+  {% if flash %}<div class="flash">{{ {'issued': '清单已发单，锁款完成', 'filled': '成交已记账', 'cancelled': '余单已撤，锁款已释放', 'setup': '新账本已建立', 'demo': '已恢复内置样例'}.get(flash, flash) }}</div>{% endif %}
+  {% if error %}<div class="error">操作未生效：{{ error }}（账面保持原样）</div>{% endif %}
+
+  <section class="cards">
+    <div class="card"><span>账上现金</span><strong>{{ money(s.cash) if s.cash is defined else '-' }} 元</strong></div>
+    <div class="card"><span>余单锁款</span><strong>{{ money(s.locked) if s.locked is defined else '-' }} 元</strong></div>
+    <div class="card accent"><span>可用现金（现金 − 锁款）</span><strong>{{ money(s.available) if s.available is defined else '-' }} 元</strong></div>
+  </section>
+
+  {% if s.stocks is defined %}
+  <section>
+    <h2>股票篮子</h2>
+    <table class="grid">
+      <thead>
+      <tr>
+        <th>代码</th><th class="num">持股数</th><th class="num">目标股数</th>
+        <th class="num">每手股数</th><th class="num">固定股价</th>
+        <th class="num">余单手数</th><th class="num">预计持股</th>
+        <th class="num">缺口市值</th><th>余单操作</th>
+      </tr>
+      </thead>
+      <tbody>
+      {% for r in s.stocks %}
+      <tr>
+        <td><code>{{ r.code }}</code></td>
+        <td class="num">{{ r.held }}</td>
+        <td class="num">{{ r.target }}</td>
+        <td class="num">{{ r.lot_size }}</td>
+        <td class="num">{{ money(r.price_cents) }}</td>
+        <td class="num">{{ r.pending_lots }}</td>
+        <td class="num">{{ r.projected }}</td>
+        <td class="num">{{ money(r.gap_value) }}</td>
+        <td>
+          {% for o in s.orders if o.code == r.code and o.status == 'ACTIVE' %}
+          <div class="orderline">
+            <span>#{{ o.id }} 余 {{ o.lots_remaining }}/{{ o.lots_total }} 手</span>
+            <form method="post" action="{{ url_for('fill') }}">
+              <input type="hidden" name="order_id" value="{{ o.id }}">
+              <input class="tiny" type="number" name="lots" min="1" max="{{ o.lots_remaining }}" value="1">
+              <button class="mini" type="submit">成交</button>
+            </form>
+            <form method="post" action="{{ url_for('cancel') }}">
+              <input type="hidden" name="order_id" value="{{ o.id }}">
+              <input class="tiny" type="number" name="lots" min="1" max="{{ o.lots_remaining }}" value="{{ o.lots_remaining }}">
+              <button class="mini warn" type="submit">撤余单</button>
+            </form>
+          </div>
+          {% endfor %}
+        </td>
+      </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </section>
+
+  <section class="trialbox">
+    <h2>补仓试算</h2>
+    <p class="hint">用「可用现金」作为预算，在每只股票每批 8 手上限内，找出让补仓后各股缺口市值平方和最小的手数清单。试算不锁款。</p>
+    <form method="post" action="{{ url_for('trial') }}">
+      <button type="submit" class="primary">计算最优清单</button>
+    </form>
+
+    {% if trial %}
+    <div class="trialresult">
+      <h3>试算清单 <span class="muted">（尚未锁款）</span></h3>
+      <table class="grid small">
+        <thead><tr><th>代码</th><th class="num">手数</th><th class="num">股数</th><th class="num">金额</th></tr></thead>
+        <tbody>
+        {% for r in s.stocks if trial.lots.get(r.code) %}
+        <tr>
+          <td><code>{{ r.code }}</code></td>
+          <td class="num">{{ trial.lots[r.code] }}</td>
+          <td class="num">{{ trial.lots[r.code] * r.lot_size }}</td>
+          <td class="num">{{ money(trial.lots[r.code] * r.lot_size * r.price_cents) }}</td>
+        </tr>
+        {% else %}
+        <tr><td colspan="4" class="muted">清单为空：预算不足或已全部达标</td></tr>
+        {% endfor %}
+        </tbody>
+      </table>
+      <ul class="facts">
+        <li>预算（可用现金）：{{ money(trial.budget_cents) }} 元</li>
+        <li>预计花费：{{ money(trial.cost_cents) }} 元</li>
+        <li>补仓前缺口平方和：{{ trial.gap_before_cents }}（分²）</li>
+        <li>补仓后缺口平方和：{{ trial.residual_cents }}（分²）</li>
+      </ul>
+      <form method="post" action="{{ url_for('issue') }}"
+            onsubmit="return confirm('确认发单会立即锁定款项。继续？');">
+        <input type="hidden" name="token" value="{{ trial.token }}">
+        <button type="submit" class="primary">确认发单（锁款）</button>
+      </form>
+      <p class="hint">确认时若可用现金或任一股票的预计持股与试算时不同，整张清单退回，账面不变。同一清单最多发一次。</p>
+    </div>
+    {% endif %}
+  </section>
+
+  <section>
+    <h2>委托</h2>
+    <table class="grid small">
+      <thead><tr><th>#</th><th>代码</th><th class="num">手数（余/总）</th><th class="num">股价</th><th>状态</th><th>试算清单</th><th>时间</th></tr></thead>
+      <tbody>
+      {% for o in s.orders %}
+      <tr>
+        <td>{{ o.id }}</td><td><code>{{ o.code }}</code></td>
+        <td class="num">{{ o.lots_remaining }}/{{ o.lots_total }}</td>
+        <td class="num">{{ money(o.price_cents) }}</td>
+        <td><span class="tag {{ o.status|lower }}">{{ {'ACTIVE': '挂单中', 'FILLED': '已全部成交', 'CANCELLED': '已撤余单'}[o.status] }}</span></td>
+        <td class="muted"><code>{{ o.trial_token[:10] }}</code></td>
+        <td class="muted">{{ o.created_at }}</td>
+      </tr>
+      {% else %}
+      <tr><td colspan="7" class="muted">暂无委托</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </section>
+
+  <section class="two">
+    <div>
+      <h2>试算与确认记录</h2>
+      <table class="grid small">
+        <thead><tr><th>清单</th><th>状态</th><th class="num">预算</th><th class="num">金额</th><th>说明</th></tr></thead>
+        <tbody>
+        {% for t in s.trials %}
+        <tr>
+          <td><code>{{ t.token[:10] }}</code></td>
+          <td><span class="tag {{ t.status|lower }}">{{ {'PENDING': '待确认', 'ISSUED': '已发单', 'REJECTED': '已退回'}[t.status] }}</span></td>
+          <td class="num">{{ money(t.available_cents) }}</td>
+          <td class="num">{{ money(t.cost_cents) }}</td>
+          <td class="muted">{{ t.decision_note or '' }}</td>
+        </tr>
+        {% else %}
+        <tr><td colspan="5" class="muted">暂无试算</td></tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    <div>
+      <h2>资金流水</h2>
+      <table class="grid small">
+        <thead><tr><th>类型</th><th>代码</th><th class="num">手数</th><th class="num">现金变动</th><th class="num">锁款变动</th><th class="num">现金余额</th><th>备注</th></tr></thead>
+        <tbody>
+        {% for l in s.ledger %}
+        <tr>
+          <td>{{ {'SETUP': '建账', 'LOCK': '锁款', 'FILL': '成交', 'CANCEL': '撤单'}.get(l.kind, l.kind) }}</td>
+          <td>{{ l.code or '-' }}</td>
+          <td class="num">{{ l.lots or '-' }}</td>
+          <td class="num">{{ money(l.cash_delta_cents) }}</td>
+          <td class="num">{{ money(l.lock_delta_cents) }}</td>
+          <td class="num">{{ money(l.cash_after_cents) }}</td>
+          <td class="muted">{{ l.note }}</td>
+        </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </section>
+  {% endif %}
+
+  <details class="setup">
+    <summary>重新填写初始账本（会清空现有委托与流水）</summary>
+    <form method="post" action="{{ url_for('setup') }}">
+      <label>初始现金（元） <input name="cash" value="120000.00" inputmode="decimal"></label>
+      <table class="grid small">
+        <thead><tr><th>股票代码</th><th>持股数</th><th>目标股数</th><th>每手股数</th><th>固定股价（元）</th></tr></thead>
+        <tbody>
+        {% for i in range(12) %}
+        <tr>
+          <td><input name="code" placeholder="{{ '如 510300' if i == 0 else '' }}"></td>
+          <td><input name="held" type="number" min="0" step="1" placeholder="0"></td>
+          <td><input name="target" type="number" min="0" step="1" placeholder="{{ '500' if i == 0 else '' }}"></td>
+          <td><input name="lot_size" type="number" min="1" step="1" placeholder="{{ '100' if i == 0 else '' }}"></td>
+          <td><input name="price" inputmode="decimal" placeholder="{{ '2.35' if i == 0 else '' }}"></td>
+        </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+      <button type="submit" class="primary">建立账本</button>
+      <p class="hint">股价用元、最多两位小数，按整数分存储；持股/目标不必是整手，但每次只能按整手买入。</p>
+    </form>
+  </details>
+</main>
+</body>
+</html>
