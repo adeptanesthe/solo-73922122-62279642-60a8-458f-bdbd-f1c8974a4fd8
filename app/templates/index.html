@@ -18,7 +18,7 @@
     </form>
   </header>
 
-  {% if flash %}<div class="flash">{{ {'issued': '清单已发单，锁款完成', 'filled': '成交已记账', 'cancelled': '余单已撤，锁款已释放', 'setup': '新账本已建立', 'demo': '已恢复内置样例'}.get(flash, flash) }}</div>{% endif %}
+  {% if flash %}<div class="flash">{{ {'issued': '清单已发单，锁款完成', 'filled': '成交已记账', 'cancelled': '余单已撤，锁款已释放', 'setup': '新账本已建立', 'demo': '已恢复内置样例', 'targets': '跟踪目标已按新值更新，可重新试算'}.get(flash, flash) }}</div>{% endif %}
   {% if error %}<div class="error">操作未生效：{{ error }}（账面保持原样）</div>{% endif %}
 
   <section class="cards">
@@ -74,6 +74,32 @@
   </section>
 
   <section class="trialbox">
+    <h2>调整指数跟踪目标</h2>
+    <p class="hint">基金调整指数跟踪目标时，在此批量修改现有股票的目标股数，沿用原账（现金、委托、流水均不动）。任一股票的新目标低于「现持 + 余单」股数时会指出对应股票，整批不改；更新后请重新试算。待确认的旧清单在发单时会按新目标与原同分规则重新核实，已非最优则整张退回。</p>
+    <form method="post" action="{{ url_for('update_targets') }}">
+      <table class="grid small">
+        <thead>
+        <tr><th>代码</th><th class="num">现持 + 余单（股）</th><th class="num">当前目标（股）</th><th class="num">新目标（股）</th></tr>
+        </thead>
+        <tbody>
+        {% for r in s.stocks %}
+        <tr>
+          <td><code>{{ r.code }}</code></td>
+          <td class="num">{{ r.projected }}</td>
+          <td class="num">{{ r.target }}</td>
+          <td>
+            <input type="hidden" name="code" value="{{ r.code }}">
+            <input class="tiny" type="number" name="target" min="{{ r.projected }}" step="1" value="{{ r.target }}">
+          </td>
+        </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+      <button type="submit" class="primary">批量更新目标（整批校验）</button>
+    </form>
+  </section>
+
+  <section class="trialbox">
     <h2>补仓试算</h2>
     <p class="hint">用「可用现金」作为预算，在每只股票每批 8 手上限内，找出让补仓后各股缺口市值平方和最小的手数清单。试算不锁款。</p>
     <form method="post" action="{{ url_for('trial') }}">
@@ -109,7 +135,7 @@
         <input type="hidden" name="token" value="{{ trial.token }}">
         <button type="submit" class="primary">确认发单（锁款）</button>
       </form>
-      <p class="hint">确认时若可用现金或任一股票的预计持股与试算时不同，整张清单退回，账面不变。同一清单最多发一次。</p>
+      <p class="hint">确认时若可用现金或任一股票的预计持股与试算时不同，整张清单退回，账面不变；若跟踪目标已调整，则按新目标与原同分规则核实，旧清单仍是当前最优才发单。同一清单最多发一次。</p>
     </div>
     {% endif %}
   </section>

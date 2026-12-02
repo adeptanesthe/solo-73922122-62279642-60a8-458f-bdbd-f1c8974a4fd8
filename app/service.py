@@ -13,6 +13,7 @@ from .planner import (
     StockSpec,
     build_plan,
     max_lots_for,
+    search_lots,
     validate_stock,
 )
 
@@ -112,6 +113,99 @@ def reset_demo(conn):
     db.reset_demo(conn)
 
 
+def update_targets(conn, codes, targets):
+    """Batch-update tracking targets of the existing basket, keeping the book.
+
+    The whole batch is rejected if any new target is below the sum of the
+    shares currently held and the shares on active remainder orders for that
+    stock; in that case no target is changed.  Cash, orders and the ledger are
+    untouched, so pending trial lists can be re-checked afterwards.
+    """
+    if not codes:
+        raise Reject("请至少提交一只股票的新目标")
+    if len(codes) != len(targets):
+        raise Reject("提交的代码与目标数量不一致")
+    if len(set(codes)) != len(codes):
+        raise Reject("提交的股票代码有重复，请整批核对后重试")
+
+    parsed = []
+    for code, text in zip(codes, targets):
+        code = str(code).strip()
+        text = str(text).strip()
+        if not code:
+            raise Reject("股票代码不能为空")
+        if not text:
+            raise Reject(f"{code}: 新目标股数不能为空")
+        try:
+            new_target = int(text)
+        except ValueError:
+            raise Reject(f"{code}: 新目标股数必须是整数")
+        if new_target < 0:
+            raise Reject(f"{code}: 新目标股数不能为负")
+        parsed.append((code, new_target))
+
+    with db.snapshot(conn):
+        stocks = {s["code"]: s for s in db.load_stocks(conn)}
+        projected = db.projected_holdings(conn)
+
+    unknown = [code for code, _ in parsed if code not in stocks]
+    if unknown:
+        raise Reject("以下股票不在现有篮子里：" + "、".join(unknown))
+
+    below = [
+        f"{code}（新目标 {new_target}，现持加余单 {projected[code]} 股）"
+        for code, new_target in parsed
+        if new_target < projected[code]
+    ]
+    if below:
+        raise Reject("新目标低于该股现持与余单股数之和：" + "、".join(below)
+                     + "，整批未改")
+
+    with db.transaction(conn):
+        # Re-check inside the write transaction: fills/cancels on other pages
+        # may have changed the projected holdings while the form was open.
+        recheck = db.projected_holdings(conn)
+        for code, new_target in parsed:
+            if new_target < recheck.get(code, 0):
+                raise Reject(
+                    f"{code}: 核实期间预计持股变为 {recheck[code]} 股，"
+                    "新目标已不够，整批未改"
+                )
+        for code, new_target in parsed:
+            conn.execute(
+                "UPDATE stocks SET target = ? WHERE code = ?",
+                (new_target, code),
+            )
+    return {code: new_target for code, new_target in parsed}
+
+
+def _optimal_plan_now(conn):
+    """Re-solve the basket on a fresh read view (no cash is locked).
+
+    Returns ``(specs, plan)`` against the targets and projected holdings
+    currently on the book; this is both the trial-time solver and the
+    reference calculation for the lock-time optimality re-check of lists
+    waiting to be issued.
+    """
+    with db.snapshot(conn):
+        cash = db.load_cash(conn)
+        locked = db.locked_cents(conn)
+        projected = db.projected_holdings(conn)
+        stocks = db.load_stocks(conn)
+
+    specs = []
+    for s in stocks:
+        held = projected.get(s["code"], s["held"])
+        if held > s["target"]:
+            raise Reject(f"{s['code']}: 预计持股已超过目标股数，请先处理现有委托")
+        specs.append(StockSpec(
+            s["code"], held, s["target"], s["lot_size"], s["price_cents"],
+            max_lots_for(held, s["target"], s["lot_size"]),
+        ))
+    plan = build_plan(specs, cash, locked)
+    return specs, plan
+
+
 def _parse_money(text, label):
     text = str(text).strip()
     if not text:
@@ -133,24 +227,13 @@ def _parse_money(text, label):
 
 def create_trial(conn):
     """Stage a topped-up basket.  Nothing is locked until the list is issued."""
+    specs, plan = _optimal_plan_now(conn)
     with db.snapshot(conn):
         cash = db.load_cash(conn)
         locked = db.locked_cents(conn)
         available = cash - locked
         projected = db.projected_holdings(conn)
-        stocks = db.load_stocks(conn)
 
-    specs = []
-    for s in stocks:
-        held = projected.get(s["code"], s["held"])
-        if held > s["target"]:
-            raise Reject(f"{s['code']}: 预计持股已超过目标股数，请先处理现有委托")
-        specs.append(StockSpec(
-            s["code"], held, s["target"], s["lot_size"], s["price_cents"],
-            max_lots_for(held, s["target"], s["lot_size"]),
-        ))
-
-    plan = build_plan(specs, cash, locked)
     lots = {spec.code: count for spec, count in zip(specs, plan.lots) if count > 0}
     token = secrets.token_urlsafe(18)
     created = db.now_iso()
@@ -245,6 +328,40 @@ def _issue_in_txn(conn, token):
     if changed:
         raise Reject(
             "预计持股与试算时不同（" + "、".join(changed[:5]) + "），整张清单已退回"
+        )
+
+    # Optimality re-check at lock time.  When available cash and projected
+    # holdings are unchanged, a tracking-target adjustment is the only thing
+    # that can move the optimum: re-solve with the current targets and the
+    # original tie rules, and only keep the old list if it is still the exact
+    # optimum.  The solve runs inside the IMMEDIATE transaction, so the book
+    # and targets it reads are exactly the ones the lock is booked against.
+    fresh_specs = []
+    for s in db.load_stocks(conn):
+        held = projected_now.get(s["code"], s["held"])
+        if held > s["target"]:
+            raise Reject(f"{s['code']}: 预计持股已超过目标股数，整张清单已退回")
+        fresh_specs.append(StockSpec(
+            s["code"], held, s["target"], s["lot_size"], s["price_cents"],
+            max_lots_for(held, s["target"], s["lot_size"]),
+        ))
+    fresh_plan = search_lots(fresh_specs, available)
+    optimal_lots = {
+        spec.code: count for spec, count in zip(fresh_specs, fresh_plan.lots)
+        if count > 0
+    }
+    if optimal_lots != stored_lots:
+        old_desc = "、".join(f"{c} {v} 手" for c, v in sorted(stored_lots.items()))
+        if optimal_lots:
+            new_desc = "、".join(
+                f"{c} {v} 手" for c, v in sorted(optimal_lots.items())
+            )
+        else:
+            new_desc = "空清单"
+        raise Reject(
+            "按当前跟踪目标与原同分规则核实，旧清单（" + old_desc
+            + "）已不是最优清单（当前最优：" + new_desc
+            + "），整张清单已退回；账面保持原样"
         )
 
     if not stored_lots or any(lots <= 0 for lots in stored_lots.values()):

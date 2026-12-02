@@ -104,6 +104,18 @@ def create_app(db_path=None):
         service.reset_demo(get_conn())
         return redirect(url_for("index", flash="demo"))
 
+    @app.post("/targets")
+    def update_targets():
+        try:
+            service.update_targets(
+                get_conn(),
+                request.form.getlist("code"),
+                request.form.getlist("target"),
+            )
+            return redirect(url_for("index", flash="targets"))
+        except Reject as exc:
+            return page(error=str(exc), status=400)
+
     @app.get("/api/state")
     def api_state():
         return jsonify(service.state(get_conn()))
